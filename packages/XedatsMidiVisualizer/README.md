@@ -45,7 +45,7 @@ add_child(keyboard)
 
 ## Requirements
 
-- Xedats package (for audio integration and `XedatsMIDIInput`)
+- **Xedats >= v0.1.0-core** (requires `XedatsMIDIInput` with `note_off` signal, `verbose_log` export, and `XedatsSingleton` with built-in base bus creation)
 - Godot 4.7+
 - MIDI hardware input requires `OS.has_feature("midi")` (platform-dependent)
 
