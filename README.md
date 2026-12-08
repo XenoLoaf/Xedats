@@ -5,6 +5,12 @@
 
 **Xedats** (**Xe**noLoaf's **D**ynamic **A**udio **T**ool **S**ystem) is a standalone, zero-dependency 3D/2D audio system plugin for Godot 4.7+. It provides object pooling, spatial audio, named event dispatch, bus routing, audio persistence, crossfading, MIDI playback, and a glTF audio import bridge — no autoloads, no external packages required.
 
+## Compatibility
+
+| Xedats | Godot |
+|--------|-------|
+| 1.1.0 | 4.7+ (verified on 4.7.2) |
+
 ---
 
 ## Features
@@ -25,7 +31,7 @@
 
 ## Installation
 
-1. Copy `addons/xedats/` into your project (or install from the Godot Asset Library).
+1. Download the release ZIP (or clone the repository) and copy `addons/xedats/` into your project. The Godot Asset Store/Library listing is pending; manual installation is the supported path for 1.1.0.
 2. Access the singleton from any script:
 
 ```gdscript
@@ -162,6 +168,19 @@ Xedats-Standalone/
 
 ---
 
+## Testing
+
+The 2D test scene runs headlessly in a project that contains `addons/xedats/`:
+
+```bash
+godot --headless --editor --path <project> --quit
+godot --headless --path <project> res://addons/xedats/Tests_2D/xedats_2d_test.tscn
+```
+
+The 2D suite is the release smoke test (9 assertions). The glTF fixture tests and
+Xebug provider tests require their optional modules and fixtures; see
+`addons/xedats/Tests_GLTF/` and `addons/xedats/Tests_Xebug/`.
+
 ## Documentation
 
 | Document | Contents |
@@ -169,6 +188,7 @@ Xedats-Standalone/
 | **[Xedats.md](addons/xedats/Xedats.md)** | Full API reference: buses, events, crossfading, MIDI, glTF, best practices |
 | **[Getting_Started.md](addons/xedats/Getting_Started.md)** | Practical setup guide with common object/interaction audio patterns |
 | **[GLTF_Docs/](addons/xedats/GLTF_Docs/)** | glTF audio authoring, spatial audio research, implementation plan |
+| **[CHANGELOG.md](CHANGELOG.md)** | Release history and compatibility notes |
 | **[THIRDPARTY_NOTICES.md](THIRDPARTY_NOTICES.md)** | Third-party dependency declarations |
 
 ---

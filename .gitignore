@@ -10,6 +10,7 @@
 export_presets.cfg
 *.pck
 *.zip
+/dist/
 
 # Internal dev files (not for public distribution)
 WORKFLOW.md

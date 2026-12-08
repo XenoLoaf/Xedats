@@ -1,6 +1,6 @@
 # Xedats — XenoLoaf's Dynamic Audio Tool System
 
-Zero-dependency 3D/2D audio system plugin for Godot 4.7+.
+Zero-dependency 3D/2D audio system plugin for Godot 4.7+ (verified on 4.7.2).
 
 ## What this package contains
 
@@ -20,9 +20,11 @@ Zero-dependency 3D/2D audio system plugin for Godot 4.7+.
 
 ## Installation
 
-### From the Godot Asset Library
+### From a release ZIP
 
-Search for **Xedats** in the in-engine Asset Library and install.
+Download the release ZIP and copy `addons/xedats/` into your project. The Asset
+Store/Library listing is pending; manual installation is the supported path for
+1.1.0.
 
 ### Manual installation
 
@@ -33,6 +35,15 @@ var audio: XedatsSingleton = XedatsSingleton.instance()
 ```
 
 The singleton creates itself lazily and attaches to the scene tree — no autoload or project settings required.
+
+## Testing
+
+The 2D test scene is the release smoke test:
+
+```bash
+godot --headless --editor --path <project> --quit
+godot --headless --path <project> res://addons/xedats/Tests_2D/xedats_2d_test.tscn
+```
 
 ## Usage
 
