@@ -123,3 +123,30 @@ func resolve(note: int, channel: int, program: int) -> Dictionary:
 		"pitch_offset": get_note_pitch_offset(note),
 		"volume_scale": get_note_volume_scale(note),
 	}
+
+
+## Both sequenced notes and live input use the sender's dimension.
+## A direct clip takes priority over a named event, including for instruments.
+static func play_resolved(container: AudioArrayContainer, event_name: String, is_2d: bool,
+		position_2d: Vector2, position_3d: Vector3) -> Node:
+	var available: bool = XedatsModuleLoader.is_2d_available() if is_2d else XedatsModuleLoader.is_3d_available()
+	if not available:
+		return null
+	var audio: XedatsSingleton = XedatsSingleton.instance()
+	if audio == null:
+		return null
+	if container != null:
+		var player: Node = audio.create_player_2d(position_2d) if is_2d else audio.create_player_3d(position_3d)
+		if player != null:
+			player.play_random_from_container(container)
+		return player
+
+	var events: AudioEventSystem = audio.get_event_system()
+	if events == null or event_name.is_empty():
+		return null
+	var event: AudioEventSystem.AudioEvent = events.get_event(event_name)
+	# Preserve the normal missing-event diagnostic on a supported route.
+	if event != null and event.is_3d != (not is_2d):
+		return null
+	var point: Vector3 = Vector3(position_2d.x, position_2d.y, 0.0) if is_2d else position_3d
+	return audio.trigger_audio_event(event_name, point)

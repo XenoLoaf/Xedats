@@ -222,8 +222,15 @@ func _resolve_player_from_route(route: Dictionary) -> Node:
 	if scene_tree == null or scene_tree.root == null:
 		return null
 	var node: Node = scene_tree.root.get_node_or_null(NodePath(player_path))
-	if node is XedatsPlayer3D or node is XedatsPlayer2D:
-		return node
+	if node == null:
+		return null
+	# Either player script may be absent. Walk the live script's ancestry
+	# so derived players still match without loading the other dimension.
+	var script: Script = node.get_script() as Script
+	while script != null:
+		if script.get_global_name() in [&"XedatsPlayer2D", &"XedatsPlayer3D"]:
+			return node
+		script = script.get_base_script()
 	return null
 
 

@@ -3,7 +3,7 @@ extends Control
 
 ## Editor dock panel for MIDI device detection, refresh, and live monitoring.
 ##
-## Opens the system MIDI driver automatically on first use and displays
+## Opens desktop MIDI inputs on first display and lists
 ## connected device names. Supports hot-plug refresh and live MIDI
 ## message monitoring (note-on, note-off, CC).
 
@@ -14,7 +14,9 @@ var _monitor_label: Label = null
 var _refresh_button: Button = null
 var _toggle_monitor_button: Button = null
 var _monitoring: bool = false
+var _driver: Object = OS
 var _midi_open: bool = false
+var _owns_driver: bool = false
 var _last_note: String = ""
 var _last_cc: String = ""
 
@@ -24,26 +26,38 @@ func _init() -> void:
 
 
 func _ready() -> void:
-	_build_ui()
-	_open_midi_driver()
+	if _status_label == null:
+		_build_ui()
+		visibility_changed.connect(_sync_visibility)
+	_sync_visibility()
+
+
+func _sync_visibility() -> void:
+	if not is_inside_tree() or not is_node_ready():
+		return
+	if is_visible_in_tree() and not _midi_open:
+		_open_midi_driver(false)
+	_update_monitor_status()
 
 
 func _exit_tree() -> void:
-	if _midi_open:
-		OS.close_midi_inputs()
+	set_process_input(false)
+	if _owns_driver:
+		_driver.close_midi_inputs()
+	_owns_driver = false
+	_midi_open = false
+	request_ready()
 
 
 # ── Input (MIDI messages) ─────────────────────────
 
 func _input(event: InputEvent) -> void:
-	if not _monitoring:
+	if not _monitoring or not _midi_open or not is_visible_in_tree():
 		return
 
 	var midi: InputEventMIDI = event as InputEventMIDI
 	if midi == null:
 		return
-
-	get_viewport().set_input_as_handled()
 
 	match midi.message:
 		MIDI_MESSAGE_NOTE_ON:
@@ -63,30 +77,51 @@ func _input(event: InputEvent) -> void:
 
 # ── MIDI Driver ───────────────────────────────────
 
-func _open_midi_driver() -> void:
+func _open_midi_driver(refresh: bool) -> void:
 	if not _is_midi_supported():
 		_status_label.text = "Status: MIDI not supported on this platform"
 		_status_label.add_theme_color_override("font_color", Color(0.9, 0.5, 0.3))
+		_devices_label.text = "Unavailable"
+		_refresh_button.disabled = true
 		return
 
-	OS.open_midi_inputs()
-	_midi_open = true
+	var web: bool = _driver.get_name() == "Web"
+	if not _midi_open:
+		# Opening Web MIDI can prompt for permission. Wait for a button press.
+		if web and not refresh:
+			_status_label.text = "Press Refresh to request Web MIDI access."
+			_devices_label.text = "Waiting for access"
+			return
+		_owns_driver = _driver.get_connected_midi_inputs().is_empty()
+		if _owns_driver:
+			_driver.open_midi_inputs()
+		_midi_open = true
+	elif refresh and _owns_driver and not web:
+		# Desktop hot-plug needs a rescan. Never restart borrowed inputs.
+		_driver.close_midi_inputs()
+		_driver.open_midi_inputs()
 	_refresh_device_list()
 
 
 func _is_midi_supported() -> bool:
-	return OS.has_feature("midi")
+	# Godot documents these OS MIDI backends but provides no "midi" feature tag.
+	return _driver.get_name() in ["Linux", "Windows", "macOS", "Web"]
 
 
 func _refresh_device_list() -> void:
 	if not _midi_open:
 		return
 
-	var devices: PackedStringArray = OS.get_connected_midi_inputs()
+	var devices: PackedStringArray = _driver.get_connected_midi_inputs()
 	if devices.is_empty():
 		_status_label.text = "Status: No MIDI devices detected"
 		_status_label.add_theme_color_override("font_color", Color(0.9, 0.7, 0.2))
-		_devices_label.text = "No devices found.\nPlug in your MIDI keyboard and press Refresh."
+		if not _owns_driver:
+			_devices_label.text = "Rescan in the tool that opened MIDI, then press Refresh."
+		elif _driver.get_name() == "Web":
+			_devices_label.text = "Check browser MIDI permission, then press Refresh."
+		else:
+			_devices_label.text = "No devices found.\nPlug in your MIDI keyboard and press Refresh."
 	else:
 		_status_label.text = "Status: %d device(s) found" % devices.size()
 		_status_label.add_theme_color_override("font_color", Color(0.3, 0.9, 0.4))
@@ -97,11 +132,9 @@ func _refresh_device_list() -> void:
 
 
 func refresh_devices() -> void:
-	if _midi_open:
-		OS.close_midi_inputs()
-	OS.open_midi_inputs()
-	_midi_open = true
-	_refresh_device_list()
+	if not is_inside_tree() or not is_node_ready() or not is_visible_in_tree():
+		return
+	_open_midi_driver(true)
 	_update_monitor_status()
 
 
@@ -109,13 +142,14 @@ func refresh_devices() -> void:
 
 func _toggle_monitoring(on: bool) -> void:
 	_monitoring = on
-	set_process_input(on)
 	_update_monitor_status()
 
 
 func _update_monitor_status() -> void:
 	if _toggle_monitor_button == null:
 		return
+	_toggle_monitor_button.disabled = not _midi_open
+	set_process_input(_monitoring and _midi_open and is_visible_in_tree())
 	_toggle_monitor_button.text = "Monitoring: ON" if _monitoring else "Monitoring: OFF"
 
 
@@ -187,7 +221,7 @@ func _build_ui() -> void:
 	btn_row.add_child(_refresh_button)
 
 	_toggle_monitor_button = Button.new()
-	_toggle_monitor_button.pressed.connect(func(): _toggle_monitoring(not _monitoring))
+	_toggle_monitor_button.toggled.connect(_toggle_monitoring)
 	_toggle_monitor_button.toggle_mode = true
 	btn_row.add_child(_toggle_monitor_button)
 	_update_monitor_status()

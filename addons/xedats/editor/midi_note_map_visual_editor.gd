@@ -59,10 +59,10 @@ const COLOR_DRAG_OVERWRITE: Color    = Color("d9b14e30")
 var note_map: MidiNoteMap = null
 var _hovered_note: int = -1
 var _selected_notes: Array = []
+var _selection_anchor: int = -1
 var _drag_origin: int = -1
 var _drag_end: int = -1
 var _dragging: bool = false
-var _undo_snapshot: Dictionary = {}
 var _show_banner: bool = true
 var _compact: bool = false
 
@@ -70,6 +70,7 @@ var _status_label: Label = null
 var _piano_area: Control = null
 var _inline_edit: LineEdit = null
 var _inline_note: int = -1
+var _original_event: Variant = null
 
 # Note name table
 const _note_names: Array[String] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
@@ -79,6 +80,8 @@ func _init() -> void:
 	title = "Piano Roll — MidiNoteMap"
 	wrap_controls = true
 	close_requested.connect(queue_free)
+	focus_exited.connect(_cancel_drag)
+	window_input.connect(_on_window_input)
 	initial_position = Window.WINDOW_INITIAL_POSITION_CENTER_SCREEN_WITH_MOUSE_FOCUS
 
 
@@ -86,6 +89,8 @@ func _ready() -> void:
 	size = Vector2(460, 620)
 	min_size = Vector2(360, 380)
 	_build_ui()
+	if note_map != null:
+		note_map.changed.connect(_on_map_changed)
 
 
 func _build_ui() -> void:
@@ -97,7 +102,7 @@ func _build_ui() -> void:
 	_piano_area = Control.new()
 	_piano_area.mouse_filter = Control.MOUSE_FILTER_STOP
 	_piano_area.gui_input.connect(_on_piano_input)
-	_piano_area.mouse_entered.connect(func(): _piano_area.grab_focus())
+	_piano_area.mouse_exited.connect(_set_hover.bind(-1))
 	_piano_area.draw.connect(_on_piano_draw)
 
 	# Scroll container
@@ -194,14 +199,8 @@ func _on_piano_draw() -> void:
 		_piano_area.draw_string(font, Vector2(4, y + KEY_HEIGHT - 4), label, HORIZONTAL_ALIGNMENT_LEFT, -1, FONT_NOTE_LABEL, label_color)
 
 		# Mapped content
-		if mapped and not selected:
-			var text: String = ""
-			if note_map.note_events.has(note):
-				text = String(note_map.note_events[note])
-			elif note_map.note_containers.has(note):
-				var c: AudioArrayContainer = note_map.note_containers[note] as AudioArrayContainer
-				if c != null:
-					text = "[%s]" % c.container_name
+		if mapped:
+			var text: String = _mapping_label(note)
 			var max_chars: int = maxi(2, (key_width - 12) / 7)
 			if text.length() > max_chars:
 				text = text.left(max_chars - 1) + "…"
@@ -218,78 +217,146 @@ func _on_piano_draw() -> void:
 
 
 func _build_status_text() -> String:
-	var mapped: int = note_map.note_events.size() + note_map.note_containers.size() if note_map else 0
+	var mapped: int = 0
+	if note_map != null:
+		mapped = note_map.note_events.size()
+		for note: Variant in note_map.note_containers:
+			if not note_map.note_events.has(note):
+				mapped += 1
 	var text: String = "%d notes mapped" % mapped
-	if _hovered_note >= 0:
+	if note_map != null and _hovered_note >= 0:
 		var octave: int = _hovered_note / 12 - 1
 		text += "  |  %s%d" % [_note_names[_hovered_note % 12], octave]
-		if note_map.note_events.has(_hovered_note):
-			text += " → %s" % note_map.note_events[_hovered_note]
+		var label: String = _mapping_label(_hovered_note)
+		if not label.is_empty():
+			text += " → " + label
 	return text
+
+
+func _mapping_label(note: int) -> String:
+	var event_name: String = String(note_map.note_events.get(note, ""))
+	var clip: AudioArrayContainer = note_map.note_containers.get(note) as AudioArrayContainer
+	if clip == null:
+		return event_name
+	var label: String = "[%s]" % (clip.container_name if not clip.container_name.is_empty() else "Clip")
+	return label if event_name.is_empty() else label + " overrides " + event_name
+
+
+func _set_hover(note: int) -> void:
+	if _hovered_note != note:
+		_hovered_note = note
+		_refresh_status()
+		_piano_area.queue_redraw()
+
+
+func _note_at(point: Vector2) -> int:
+	# Captured mouse releases can land on clipped rows or outside the window.
+	var scroll: ScrollContainer = _piano_area.get_parent() as ScrollContainer
+	if not Rect2(Vector2.ZERO, _piano_area.size).has_point(point):
+		return -1
+	if not Rect2(Vector2.ZERO, scroll.size).has_point(point + _piano_area.position):
+		return -1
+	if point.y < CANVAS_PAD_TOP or point.y >= CANVAS_PAD_TOP + 128 * KEY_HEIGHT:
+		return -1
+	return _y_to_note(point.y)
+
+
+func _cancel_drag() -> void:
+	_dragging = false
+	_drag_origin = -1
+	_drag_end = -1
+	if _piano_area != null:
+		_piano_area.queue_redraw()
+
+
+func _on_window_input(event: InputEvent) -> void:
+	var key: InputEventKey = event as InputEventKey
+	if key != null and key.pressed and key.keycode == KEY_ESCAPE:
+		_cancel_drag()
+		_cancel_inline_edit()
 
 
 func _on_piano_input(event: InputEvent) -> void:
 	if note_map == null:
 		return
-
-	var mouse_event: InputEventMouseButton = event as InputEventMouseButton
-	if mouse_event != null:
-		var note: int = _y_to_note(mouse_event.position.y)
-		if mouse_event.pressed:
-			if mouse_event.button_index == MOUSE_BUTTON_LEFT:
-				_cancel_inline_edit()
-				if mouse_event.shift_pressed and _selected_notes.size() > 0:
-					_select_range(_selected_notes.back(), note)
-				elif mouse_event.ctrl_pressed:
-					_toggle_selection(note)
-				else:
-					_select_single(note)
-				_drag_origin = note
-				_drag_end = note
-				_show_banner = false
-			elif mouse_event.button_index == MOUSE_BUTTON_RIGHT:
-				_cancel_inline_edit()
-				if mouse_event.shift_pressed or _selected_notes.size() > 1:
-					_clear_range()
-				else:
-					_clear_note(note)
-		else:
-			# Released
-			if mouse_event.button_index == MOUSE_BUTTON_LEFT and _dragging:
-				_commit_range_paint()
-			_dragging = false
-			_drag_origin = -1
-			_drag_end = -1
-		_piano_area.queue_redraw()
-		return
-
 	var motion: InputEventMouseMotion = event as InputEventMouseMotion
 	if motion != null:
-		_hovered_note = _y_to_note(motion.position.y)
-		if Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT) and _drag_origin >= 0:
-			_drag_end = _y_to_note(motion.position.y)
-			_dragging = true
-		_piano_area.queue_redraw()
+		_set_hover(_note_at(motion.position))
+		if _drag_origin >= 0:
+			if not (motion.button_mask & MOUSE_BUTTON_MASK_LEFT):
+				_cancel_drag()
+			else:
+				_drag_end = _hovered_note
+				_dragging = _dragging or _drag_end != _drag_origin
+				_piano_area.queue_redraw()
 		return
+
+	var button: InputEventMouseButton = event as InputEventMouseButton
+	if button == null or button.button_index not in [MOUSE_BUTTON_LEFT, MOUSE_BUTTON_RIGHT]:
+		return
+	var note: int = _note_at(button.position)
+	if button.canceled:
+		_cancel_drag()
+		return
+	if not button.pressed:
+		if button.button_index == MOUSE_BUTTON_LEFT:
+			if note >= 0 and _drag_origin >= 0:
+				if _dragging:
+					_drag_end = note
+					_commit_range_paint()
+				elif note == _drag_origin:
+					_select_single(note)
+			_cancel_drag()
+		return
+
+	_cancel_drag()
+	_cancel_inline_edit()
+	if note < 0:
+		return
+	if button.button_index == MOUSE_BUTTON_RIGHT:
+		if button.shift_pressed or _selected_notes.size() > 1:
+			_clear_range()
+		else:
+			_clear_note(note)
+		return
+
+	_show_banner = false
+	if button.shift_pressed:
+		if _selection_anchor < 0 or _selected_notes.is_empty():
+			_selection_anchor = note
+		_select_range(_selection_anchor, note)
+	elif button.ctrl_pressed:
+		_toggle_selection(note)
+		if note in _selected_notes:
+			_selection_anchor = note
+		elif _selection_anchor == note:
+			_selection_anchor = -1 if _selected_notes.is_empty() else int(_selected_notes.back())
+	else:
+		_selection_anchor = note
+		_selected_notes = [note]
+		_drag_origin = note
+		_drag_end = note
 
 
 func _cancel_inline_edit() -> void:
 	if _inline_edit != null:
+		# The queued field may lose focus after the next field has opened.
+		_inline_edit.focus_exited.disconnect(_cancel_inline_edit)
+		_inline_edit.text_submitted.disconnect(_on_inline_confirm)
 		_inline_edit.queue_free()
 		_inline_edit = null
 		_inline_note = -1
+		_original_event = null
 		_piano_area.queue_redraw()
 
 
 func _select_single(note: int) -> void:
-	_undo_snapshot = note_map.note_events.duplicate()
 	_selected_notes.clear()
 	_selected_notes.append(note)
 	_spawn_inline_edit(note)
 
 
 func _select_range(from: int, to: int) -> void:
-	_undo_snapshot = note_map.note_events.duplicate()
 	var start: int = mini(from, to)
 	var end: int = maxi(from, to)
 	_selected_notes.clear()
@@ -305,47 +372,70 @@ func _toggle_selection(note: int) -> void:
 
 
 func _clear_note(note: int) -> void:
-	_undo_snapshot = note_map.note_events.duplicate()
-	note_map.note_events.erase(note)
-	note_map.note_containers.erase(note)
 	_selected_notes.erase(note)
-	notify_property_list_changed()
-	_refresh_status()
+	_clear_notes([note])
 
 
 func _clear_range() -> void:
-	_undo_snapshot = note_map.note_events.duplicate()
-	for note: int in _selected_notes:
-		note_map.note_events.erase(note)
-		note_map.note_containers.erase(note)
+	var notes: Array = _selected_notes.duplicate()
 	_selected_notes.clear()
-	notify_property_list_changed()
-	_refresh_status()
+	_clear_notes(notes)
+
+
+func _clear_notes(notes: Array) -> void:
+	var events: Dictionary = note_map.note_events.duplicate()
+	var containers: Dictionary = note_map.note_containers.duplicate()
+	for note: int in notes:
+		events.erase(note)
+		containers.erase(note)
+	_commit_mapping("Clear MIDI note mappings", events, containers)
 
 
 func _commit_range_paint() -> void:
-	if _drag_origin < 0 or _drag_end < 0:
+	if _drag_origin < 0 or _drag_end < 0 or _drag_origin == _drag_end:
 		return
-	if abs(_drag_origin - _drag_end) < 2:
-		return
-
-	_undo_snapshot = note_map.note_events.duplicate()
+	_cancel_inline_edit()
+	var events: Dictionary = note_map.note_events.duplicate()
 	var start: int = mini(_drag_origin, _drag_end)
 	var end: int = maxi(_drag_origin, _drag_end)
-
-	# Use the drag-origin key's event name as the paint ink
-	var ink: String = ""
-	if note_map.note_events.has(_drag_origin):
-		ink = String(note_map.note_events[_drag_origin])
-
-	for n: int in range(start, end + 1):
+	var ink: String = String(events.get(_drag_origin, ""))
+	for note: int in range(start, end + 1):
 		if ink.is_empty():
-			note_map.note_events.erase(n)
+			events.erase(note)
 		else:
-			note_map.note_events[n] = ink
+			events[note] = ink
+	_commit_mapping("Paint MIDI note events", events, note_map.note_containers)
 
-	notify_property_list_changed()
+
+func _commit_mapping(action: String, events: Dictionary, containers: Dictionary) -> void:
+	var events_changed: bool = events != note_map.note_events
+	var containers_changed: bool = containers != note_map.note_containers
+	if not events_changed and not containers_changed:
+		return
+
+	# History must remain valid after this window closes. Target only the resource.
+	var history: EditorUndoRedoManager = EditorInterface.get_editor_undo_redo()
+	history.create_action(action, UndoRedo.MERGE_DISABLE, note_map)
+	if events_changed:
+		history.add_do_property(note_map, &"note_events", events)
+		history.add_undo_property(note_map, &"note_events", note_map.note_events.duplicate())
+	if containers_changed:
+		history.add_do_property(note_map, &"note_containers", containers)
+		history.add_undo_property(note_map, &"note_containers", note_map.note_containers.duplicate())
+	history.add_do_method(note_map, &"emit_changed")
+	history.add_undo_method(note_map, &"emit_changed")
+	history.commit_action()
+
+
+func _edit_is_stale() -> bool:
+	return _inline_note >= 0 and note_map.note_events.get(_inline_note) != _original_event
+
+
+func _on_map_changed() -> void:
+	if _edit_is_stale():
+		_cancel_inline_edit()
 	_refresh_status()
+	_piano_area.queue_redraw()
 
 
 func _spawn_inline_edit(note: int) -> void:
@@ -355,6 +445,7 @@ func _spawn_inline_edit(note: int) -> void:
 	var key_width: int = maxi(CANVAS_WIDTH_MIN, int(_piano_area.size.x) - LABEL_WIDTH - CANVAS_PAD_RIGHT)
 
 	_inline_note = note
+	_original_event = note_map.note_events.get(note)
 	_inline_edit = LineEdit.new()
 	_inline_edit.position = Vector2(LABEL_WIDTH, y)
 	_inline_edit.size = Vector2(key_width, KEY_HEIGHT)
@@ -393,14 +484,21 @@ func _make_edit_style() -> StyleBoxFlat:
 
 
 func _on_inline_confirm(value: String) -> void:
+	if _inline_note < 0 or note_map == null:
+		return
+	# Direct dictionary edits can bypass Resource.changed.
+	if _edit_is_stale() or is_queued_for_deletion():
+		_cancel_inline_edit()
+		_refresh_status()
+		return
+	var events: Dictionary = note_map.note_events.duplicate()
 	var trimmed: String = value.strip_edges()
 	if trimmed.is_empty():
-		note_map.note_events.erase(_inline_note)
+		events.erase(_inline_note)
 	else:
-		note_map.note_events[_inline_note] = trimmed
-	notify_property_list_changed()
-	_refresh_status()
+		events[_inline_note] = trimmed
 	_cancel_inline_edit()
+	_commit_mapping("Edit MIDI note event", events, note_map.note_containers)
 
 
 func _refresh_status() -> void:

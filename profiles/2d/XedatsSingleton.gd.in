@@ -1,0 +1,40 @@
+class_name XedatsSingleton
+extends "XedatsAudioCore.gd"
+
+## 2D distribution. Keep spatial entry points callable for shared clients.
+## A spatial request never creates a node or redirects playback into 2D.
+
+func get_player_from_pool() -> Node:
+	return null
+
+
+func return_player_to_pool(_player: Node) -> void:
+	pass
+
+
+func create_player_3d(_position: Vector3 = Vector3.ZERO, _parent: Node = null) -> Node:
+	return null
+
+
+func create_listener_3d(_position: Vector3 = Vector3.ZERO, _parent: Node = null) -> Node:
+	return null
+
+
+func set_current_listener(_listener: Node) -> void:
+	pass
+
+
+func get_current_listener() -> Node:
+	return null
+
+
+func play_audio_at_position(_stream: AudioStream, _position: Vector3, _volume: float = 1.0, _category: String = "SFX") -> Node:
+	return null
+
+
+func play_audio_container_at_position(_container: AudioArrayContainer, _position: Vector3, _category: String = "SFX") -> Node:
+	return null
+
+
+func get_active_player_bus_routes() -> Array[Dictionary]:
+	return []

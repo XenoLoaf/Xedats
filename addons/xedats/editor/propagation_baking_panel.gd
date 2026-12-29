@@ -4,8 +4,15 @@ extends VBoxContainer
 const PROFILE_EXT: String = ".tres"
 
 var _profile_dir: String = ""
-var _profiles: Dictionary = {}
+var _loaded: XedatsPrecomputedPropagationProfile
+var _baseline: Dictionary = {}
+var _populating: bool = false
+var _status: Label
+var _discard_button: Button
 var _selected_path: String = ""
+var _loaded_hash: String = ""
+var _delete_dialog: ConfirmationDialog
+var _pending_delete: String = ""
 var _dirty: bool = false
 
 # --- UI references ---
@@ -87,6 +94,15 @@ func _build_ui() -> void:
 	refresh_btn.pressed.connect(_refresh_list)
 	dir_hbox.add_child(refresh_btn)
 
+	_status = Label.new()
+	_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	add_child(_status)
+	_discard_button = Button.new()
+	_discard_button.text = "Discard Changes"
+	_discard_button.pressed.connect(_discard_changes)
+	_discard_button.hide()
+	add_child(_discard_button)
+
 	# ── Body: split profile list + detail ────────────────────────────
 	var split: HSplitContainer = HSplitContainer.new()
 	split.size_flags_vertical = Control.SIZE_EXPAND_FILL
@@ -118,6 +134,13 @@ func _build_ui() -> void:
 	delete_btn.text = "Delete"
 	delete_btn.pressed.connect(_on_delete)
 	list_btn_hbox.add_child(delete_btn)
+
+	_delete_dialog = ConfirmationDialog.new()
+	_delete_dialog.title = "Delete propagation profile?"
+	_delete_dialog.ok_button_text = "Delete"
+	_delete_dialog.confirmed.connect(_confirm_delete)
+	_delete_dialog.canceled.connect(_cancel_delete)
+	add_child(_delete_dialog)
 
 	# Right: detail form (scrollable)
 	var scroll: ScrollContainer = ScrollContainer.new()
@@ -201,6 +224,7 @@ func _build_detail_form() -> void:
 	_enable_occ_cb = CheckBox.new()
 	_enable_occ_cb.text = "Enable Occlusion"
 	_enable_occ_cb.disabled = true
+	_enable_occ_cb.toggled.connect(_mark_dirty)
 	_detail_container.add_child(_enable_occ_cb)
 
 	var occ_int_hbox: HBoxContainer = HBoxContainer.new()
@@ -234,6 +258,7 @@ func _build_detail_form() -> void:
 	_enable_df_cb = CheckBox.new()
 	_enable_df_cb.text = "Enable Distance Filtering"
 	_enable_df_cb.disabled = true
+	_enable_df_cb.toggled.connect(_mark_dirty)
 	_detail_container.add_child(_enable_df_cb)
 
 	# ── Audio Filters ────────────────────────────────────────────────
@@ -248,7 +273,7 @@ func _build_detail_form() -> void:
 	_lowpass_spin = SpinBox.new()
 	_lowpass_spin.min_value = -1.0
 	_lowpass_spin.max_value = 20000.0
-	_lowpass_spin.step = 10.0
+	_lowpass_spin.step = 1.0
 	_lowpass_spin.tooltip_text = "Low-pass cutoff in Hz (-1 = disabled)"
 	_lowpass_spin.value_changed.connect(_mark_dirty)
 	_detail_container.add_child(_labeled("Lowpass Hz", _lowpass_spin))
@@ -256,7 +281,7 @@ func _build_detail_form() -> void:
 	_highpass_spin = SpinBox.new()
 	_highpass_spin.min_value = -1.0
 	_highpass_spin.max_value = 20000.0
-	_highpass_spin.step = 10.0
+	_highpass_spin.step = 1.0
 	_highpass_spin.tooltip_text = "High-pass cutoff in Hz (-1 = disabled)"
 	_highpass_spin.value_changed.connect(_mark_dirty)
 	_detail_container.add_child(_labeled("Highpass Hz", _highpass_spin))
@@ -348,24 +373,26 @@ func _section_gap() -> Control:
 # ── List management ──────────────────────────────────────────────
 
 func _refresh_list() -> void:
-	_profile_dir = _dir_edit.text.strip_edges()
-	if _profile_dir.is_empty():
+	if _protect_draft():
 		return
-
-	_profiles.clear()
-	_file_list.clear()
-
-	var dir: DirAccess = DirAccess.open(_profile_dir)
+	var requested: String = _dir_edit.text.strip_edges()
+	var dir: DirAccess = DirAccess.open(requested) if not requested.is_empty() else null
 	if dir == null:
-		push_warning("Xedats baking tool: cannot open directory '%s'" % _profile_dir)
+		_dir_edit.text = _profile_dir
+		_status.text = "Cannot open the selected directory."
 		return
-
+	_profile_dir = requested
+	_dir_edit.text = requested
+	_cancel_delete()
+	_file_list.clear()
+	_selected_path = ""
+	_loaded_hash = ""
+	_loaded = null
+	_status.text = ""
 	dir.list_dir_begin()
 	var fname: String = dir.get_next()
 	while not fname.is_empty():
 		if fname.ends_with(PROFILE_EXT) and not dir.current_is_dir():
-			var full_path: String = _profile_dir.path_join(fname)
-			_profiles[full_path] = null
 			_file_list.add_item(fname.trim_suffix(PROFILE_EXT))
 		fname = dir.get_next()
 	dir.list_dir_end()
@@ -374,28 +401,36 @@ func _refresh_list() -> void:
 
 
 func _on_file_selected(index: int) -> void:
-	if index < 0 or index >= _file_list.item_count:
+	if _protect_draft() or index < 0 or index >= _file_list.item_count:
 		return
 
 	var item_text: String = _file_list.get_item_text(index)
 	var full_path: String = _profile_dir.path_join(item_text + PROFILE_EXT)
 
-	# Load profile
+	_cancel_delete()
+	var before: String = _file_hash(full_path)
+	if before.is_empty():
+		_restore_selection()
+		_status.text = "Profile missing or unreadable. Refresh the list."
+		return
 	var profile: Resource = ResourceLoader.load(full_path, "", ResourceLoader.CACHE_MODE_REPLACE)
-	if profile == null or not profile is XedatsPrecomputedPropagationProfile:
-		push_warning("Xedats baking tool: failed to load profile at '%s'" % full_path)
+	if not profile is XedatsPrecomputedPropagationProfile or before != _file_hash(full_path):
+		_restore_selection()
+		_status.text = "Cannot load this propagation profile."
 		return
 
-	_profiles[full_path] = profile
 	_selected_path = full_path
-	_dirty = false
-	_populate_form(profile as XedatsPrecomputedPropagationProfile)
+	_loaded_hash = before
+	# Keep the draft independent of subsequent resource cache reloads.
+	_populate_form(profile.duplicate() as XedatsPrecomputedPropagationProfile)
 	_set_detail_visible(true)
 
 
 # ── Form population ─────────────────────────────────────────────
 
 func _populate_form(profile: XedatsPrecomputedPropagationProfile) -> void:
+	_populating = true
+	_loaded = profile
 	_propagation_id_edit.text = profile.propagation_id
 	_probe_region_id_edit.text = profile.probe_region_id
 	_gain_mult_slider.value = profile.gain_multiplier
@@ -418,6 +453,9 @@ func _populate_form(profile: XedatsPrecomputedPropagationProfile) -> void:
 	_reverb_room_slider.value = profile.reverb_room_size
 	_reverb_room_label.text = "%0.2f" % profile.reverb_room_size
 	_target_bus_edit.text = profile.target_bus_name
+	_baseline = _form_values()
+	_populating = false
+	_mark_dirty()
 
 
 func _set_detail_visible(visible: bool) -> void:
@@ -459,109 +497,188 @@ func _on_rr_changed(value: float) -> void:
 	_mark_dirty()
 
 
-func _mark_dirty() -> void:
-	_dirty = true
+func _mark_dirty(_value: Variant = null) -> void:
+	if _populating or _loaded == null:
+		return
+	_cancel_delete()
+	_dirty = _selected_path.is_empty() or _form_values() != _baseline
+	_discard_button.visible = _dirty
+	_status.text = "Unsaved changes. Save or discard before switching profiles." if _dirty else ""
+
+
+func _restore_selection() -> void:
+	_file_list.deselect_all()
+	for i: int in _file_list.item_count:
+		if _profile_dir.path_join(_file_list.get_item_text(i) + PROFILE_EXT) == _selected_path:
+			_file_list.select(i)
+			return
+
+
+func _protect_draft() -> bool:
+	if _dirty:
+		_dir_edit.text = _profile_dir
+		_restore_selection()
+		_status.text = "Unsaved changes. Save or discard before continuing."
+	return _dirty
+
+
+func _discard_changes() -> void:
+	if not _dirty:
+		return
+	_dir_edit.text = _profile_dir
+	if _selected_path.is_empty():
+		_loaded = null
+		_dirty = false
+		_discard_button.hide()
+		_status.text = ""
+		_set_detail_visible(false)
+	else:
+		_populate_form(_loaded)
+	_restore_selection()
 
 
 # ── Actions ─────────────────────────────────────────────────────
 
 func _on_create_new() -> void:
-	var profile: XedatsPrecomputedPropagationProfile = XedatsPrecomputedPropagationProfile.new()
-	profile.propagation_id = ""
-	profile.probe_region_id = ""
-	profile.gain_multiplier = 1.0
-	profile.override_enable_occlusion = false
-	profile.enable_occlusion = true
-	profile.override_enable_distance_filtering = false
-	profile.enable_distance_filtering = true
-	profile.occlusion_intensity = 0.5
-	profile.lowpass_cutoff_hz = -1.0
-	profile.highpass_cutoff_hz = -1.0
-	profile.reverb_wet = -1.0
-	profile.reverb_room_size = -1.0
-	profile.target_bus_name = ""
-
+	if _protect_draft():
+		return
 	_selected_path = ""
-	_dirty = true
-	_populate_form(profile)
+	_loaded_hash = ""
+	_file_list.deselect_all()
+	_populate_form(XedatsPrecomputedPropagationProfile.new())
 	_set_detail_visible(true)
 	_propagation_id_edit.grab_focus()
 
 
-func _on_delete() -> void:
-	if _selected_path.is_empty():
-		return
+func _file_hash(path: String) -> String:
+	if not FileAccess.file_exists(path):
+		return ""
+	return FileAccess.get_sha256(path)
 
+
+func _matches_selection() -> bool:
 	var selection: PackedInt32Array = _file_list.get_selected_items()
-	if selection.size() == 0:
+	if _selected_path.is_empty():
+		if selection.is_empty():
+			return true
+	elif selection.size() == 1:
+		var filename: String = _file_list.get_item_text(selection[0]) + PROFILE_EXT
+		if _profile_dir.path_join(filename) == _selected_path:
+			return true
+	_restore_selection()
+	_status.text = "Selection restored. Check the profile and try again."
+	return false
+
+
+func _unchanged_on_disk() -> bool:
+	if not _loaded_hash.is_empty() and _file_hash(_selected_path) == _loaded_hash:
+		return true
+	_status.text = "Profile changed or unavailable. Save a copy under a new ID or discard edits and refresh."
+	return false
+
+
+func _can_delete() -> bool:
+	if is_queued_for_deletion() or _protect_draft() or _selected_path.is_empty() or _loaded == null:
+		return false
+	if _dir_edit.text.strip_edges() != _profile_dir:
+		_dir_edit.text = _profile_dir
+		_status.text = "Directory restored. Check the selection before deleting."
+		return false
+	return _matches_selection() and _unchanged_on_disk()
+
+
+func _on_delete() -> void:
+	if not _can_delete():
 		return
+	_pending_delete = _selected_path
+	_delete_dialog.dialog_text = "Permanently delete this profile?\n%s" % _pending_delete
+	_delete_dialog.popup_centered()
 
-	var name: String = _selected_path.get_file().trim_suffix(PROFILE_EXT)
-	push_warning("Xedats baking tool: deleting '%s'" % name)
 
-	var file: DirAccess = DirAccess.open(_profile_dir)
-	if file == null:
-		push_error("Xedats baking tool: cannot open directory '%s'" % _profile_dir)
+func _cancel_delete() -> void:
+	_pending_delete = ""
+	_delete_dialog.hide()
+
+
+func _confirm_delete() -> void:
+	var path: String = _pending_delete
+	_cancel_delete()
+	if path.is_empty() or path != _selected_path or not _can_delete():
 		return
-
-	var err: int = file.remove(_selected_path.get_file())
+	var err: Error = DirAccess.remove_absolute(path)
 	if err != OK:
-		push_error("Xedats baking tool: failed to delete '%s' (error %d)" % [_selected_path, err])
+		_status.text = "Delete failed (%s)." % error_string(err)
 		return
-
 	_refresh_list()
-	_set_detail_visible(false)
 
 
 func _on_save() -> void:
+	_cancel_delete()
+	if is_queued_for_deletion() or _loaded == null or not _matches_selection():
+		return
+	if _dir_edit.text.strip_edges() != _profile_dir:
+		_dir_edit.text = _profile_dir
+		_status.text = "Directory restored. Save again to use the active directory."
+		return
 	var propagation_id: String = _propagation_id_edit.text.strip_edges()
-	if propagation_id.is_empty():
-		push_warning("Xedats baking tool: propagation_id is required before saving")
-		_propagation_id_edit.add_theme_color_override("font_color", Color(1.0, 0.3, 0.3))
+	if not propagation_id.is_valid_filename() or propagation_id in [".", ".."]:
+		_status.text = "Enter a valid propagation ID without path separators."
+		return
+	# Region fallback profiles may use a filename different from their internal ID.
+	var save_path: String = _selected_path
+	if save_path.is_empty() or propagation_id != _baseline["propagation_id"]:
+		save_path = _profile_dir.path_join(propagation_id + PROFILE_EXT)
+	if save_path == _selected_path:
+		if not _unchanged_on_disk():
+			return
+	elif FileAccess.file_exists(save_path):
+		_status.text = "That profile already exists. Choose another ID."
 		return
 
-	_propagation_id_edit.add_theme_color_override("font_color", Color(1.0, 1.0, 1.0))
-
-	var profile: XedatsPrecomputedPropagationProfile = XedatsPrecomputedPropagationProfile.new()
-	_read_form_into(profile)
-
-	# Determine save path
-	var filename: String = propagation_id + PROFILE_EXT
-	var save_path: String = _profile_dir.path_join(filename)
+	# Keep untouched values at their original precision, even for stepped sliders.
+	var profile: XedatsPrecomputedPropagationProfile = _loaded.duplicate() as XedatsPrecomputedPropagationProfile
+	var values: Dictionary = _form_values()
+	for key: String in values:
+		if values[key] != _baseline[key]:
+			profile.set(key, values[key])
 
 	var result: int = ResourceSaver.save(profile, save_path)
 	if result != OK:
-		push_error("Xedats baking tool: failed to save profile at '%s' (error %d)" % [save_path, result])
+		_status.text = "Save failed (%s). Your changes are still here." % error_string(result)
 		return
 
 	_dirty = false
-	_selected_path = save_path
+	_discard_button.hide()
 	_refresh_list()
 
 	for i: int in _file_list.item_count:
-		if _file_list.get_item_text(i) == propagation_id:
+		if _file_list.get_item_text(i) == save_path.get_file().trim_suffix(PROFILE_EXT):
 			_file_list.select(i)
 			_on_file_selected(i)
 			break
 
 
-func _read_form_into(profile: XedatsPrecomputedPropagationProfile) -> void:
-	profile.propagation_id = _propagation_id_edit.text.strip_edges()
-	profile.probe_region_id = _probe_region_id_edit.text.strip_edges()
-	profile.gain_multiplier = _gain_mult_slider.value
-	profile.override_enable_occlusion = _override_occ_cb.button_pressed
-	profile.enable_occlusion = _enable_occ_cb.button_pressed
-	profile.override_enable_distance_filtering = _override_df_cb.button_pressed
-	profile.enable_distance_filtering = _enable_df_cb.button_pressed
-	profile.occlusion_intensity = _occ_intensity_slider.value
-	profile.lowpass_cutoff_hz = _lowpass_spin.value
-	profile.highpass_cutoff_hz = _highpass_spin.value
-	profile.reverb_wet = _reverb_wet_slider.value
-	profile.reverb_room_size = _reverb_room_slider.value
-	profile.target_bus_name = _target_bus_edit.text.strip_edges()
+func _form_values() -> Dictionary:
+	return {
+		"propagation_id": _propagation_id_edit.text.strip_edges(),
+		"probe_region_id": _probe_region_id_edit.text.strip_edges(),
+		"gain_multiplier": _gain_mult_slider.value,
+		"override_enable_occlusion": _override_occ_cb.button_pressed,
+		"enable_occlusion": _enable_occ_cb.button_pressed,
+		"override_enable_distance_filtering": _override_df_cb.button_pressed,
+		"enable_distance_filtering": _enable_df_cb.button_pressed,
+		"occlusion_intensity": _occ_intensity_slider.value,
+		"lowpass_cutoff_hz": _lowpass_spin.value,
+		"highpass_cutoff_hz": _highpass_spin.value,
+		"reverb_wet": _reverb_wet_slider.value,
+		"reverb_room_size": _reverb_room_slider.value,
+		"target_bus_name": _target_bus_edit.text.strip_edges(),
+	}
 
 
 func _on_browse() -> void:
+	if _protect_draft():
+		return
 	var fd: EditorFileDialog = EditorFileDialog.new()
 	fd.file_mode = EditorFileDialog.FILE_MODE_OPEN_DIR
 	fd.current_dir = _profile_dir
@@ -573,5 +690,4 @@ func _on_browse() -> void:
 
 func _on_browse_selected(dir: String) -> void:
 	_dir_edit.text = dir
-	_profile_dir = dir
 	_refresh_list()

@@ -23,7 +23,7 @@ const PORTAL_STATE_STUB_SCRIPT: Script = preload("res://addons/xedats/Tests_GLTF
 # gain=1.0, density=0.5 -> center=0.75; variance=0.4, max_spread=0.25 -> half=0.1
 const EXPECTED_TEXTURE_VOL_MIN: float = 0.65
 const EXPECTED_TEXTURE_VOL_MAX: float = 0.85
-static var EXPECTED_RELATIVE_STREAM: String = XedatsGLTFConfig.project_root() + "/Sound/Test_/Other/open_gate_sfx.wav"
+static var EXPECTED_RELATIVE_STREAM: String = XedatsGLTFConfig.fixtures_root() + "/Audio/open_gate_sfx.wav"
 const EXPECTED_RELATIVE_EVENT: String = "fixture_relative_uri_emitter"
 const EXPECTED_EVENT_NAME: String = "fixture_gate_event"
 const EXPECTED_NAME_FALLBACK_EVENT: String = "fixture_name_fallback_event"
@@ -39,15 +39,16 @@ const EXPECTED_OMI_PRECEDENCE_NODE: String = "FixtureOMIPrecedenceNode"
 const EXPECTED_OMI_PRECEDENCE_NODE_BUS: String = "FixtureOMIPrecedenceNodeBus"
 const EXPECTED_OMI_DEFAULT_BUS_NODE: String = "FixtureOMIDefaultBusNode"
 const EXPECTED_OMI_DEFAULT_BUS_NAME: String = "XedatsOMI_FixtureOMIDefaultBusNode"
-static var EXPECTED_CAP_PATH_0: String = XedatsGLTFConfig.project_root() + "/Sound/Test_/Other/door_unlock_sfx.wav"
-static var EXPECTED_CAP_PATH_1: String = XedatsGLTFConfig.project_root() + "/Sound/Test_/Other/open_gate_sfx.wav"
-static var EVENT_AUDIO_PATH: String = XedatsGLTFConfig.project_root() + "/Sound/Test_/Other/door_unlock_sfx.wav"
+static var EXPECTED_CAP_PATH_0: String = XedatsGLTFConfig.fixtures_root() + "/Audio/door_unlock_sfx.wav"
+static var EXPECTED_CAP_PATH_1: String = XedatsGLTFConfig.fixtures_root() + "/Audio/open_gate_sfx.wav"
+static var EVENT_AUDIO_PATH: String = XedatsGLTFConfig.fixtures_root() + "/Audio/door_unlock_sfx.wav"
 
 var _extension: GLTFDocumentExtensionXedatsAudio = null
 var _event_hits: Array[String] = []
 var _fixture_roots: Array[Node] = []
 var _failures: Array[String] = []
 var _registered_event_names: Array[String] = []
+var _fallback_playback: WeakRef
 var _teardown_complete: bool = false
 
 
@@ -65,7 +66,7 @@ func _teardown_runner() -> void:
 		return
 	_teardown_complete = true
 
-	var xedats: XedatsSingleton = XedatsSingleton.instance()
+	var xedats: XedatsSingleton = XedatsSingleton.peek_instance()
 	if xedats != null:
 		var event_system: AudioEventSystem = xedats.get_event_system()
 		if event_system != null and event_system.event_triggered.is_connected(_on_event_triggered):
@@ -91,7 +92,7 @@ func _teardown_runner() -> void:
 
 
 func _teardown_dynamic_service() -> void:
-	var service: XedatsDynamicApproximationService = XedatsDynamicApproximationService.instance()
+	var service: XedatsDynamicApproximationService = XedatsDynamicApproximationService.peek_instance()
 	if service == null:
 		return
 
@@ -115,13 +116,13 @@ func _run_fixture_suite() -> void:
 	_validate_default_category_fixture()
 	await get_tree().process_frame
 
-	_validate_emitter_ready_mute_gate_fixture()
+	await _validate_emitter_ready_mute_gate_fixture()
 	await get_tree().process_frame
 
-	_validate_event_name_fixture()
+	await _validate_event_name_fixture()
 	await get_tree().process_frame
 
-	_validate_name_fallback_fixture()
+	await _validate_name_fallback_fixture()
 	await get_tree().process_frame
 
 	_validate_xedats_extras_validation_fixtures()
@@ -136,7 +137,7 @@ func _run_fixture_suite() -> void:
 	_validate_distance_policy_fixture()
 	await get_tree().process_frame
 
-	_validate_portal_source_path_auto_bind_fixtures()
+	await _validate_portal_source_path_auto_bind_fixtures()
 	await get_tree().process_frame
 
 	_validate_dynamic_approximation_service()
@@ -160,9 +161,16 @@ func _run_fixture_suite() -> void:
 	_validate_omi_material_default_bus_fixture(xedats)
 	await get_tree().process_frame
 
-	_validate_xedats_unavailable_fallback_fixture()
+	await _validate_xedats_unavailable_fallback_fixture()
 	await get_tree().process_frame
 
+	_teardown_runner()
+	# The audio thread can still own a stopped WAV after the scene is freed.
+	if _fallback_playback != null:
+		var deadline: int = Time.get_ticks_msec() + 1000
+		while _fallback_playback.get_ref() != null and Time.get_ticks_msec() < deadline:
+			await get_tree().process_frame
+		_expect(_fallback_playback.get_ref() == null, "Fallback audio playback did not release after teardown.")
 	_print_summary()
 
 
@@ -669,8 +677,8 @@ func _validate_distance_policy_fixture() -> void:
 
 
 func _validate_portal_source_path_auto_bind_fixtures() -> void:
-	_validate_portal_source_path_dot_fixture()
-	_validate_portal_source_path_bad_fixture()
+	await _validate_portal_source_path_dot_fixture()
+	await _validate_portal_source_path_bad_fixture()
 
 
 func _validate_portal_source_path_dot_fixture() -> void:
@@ -1647,6 +1655,11 @@ func _validate_xedats_unavailable_fallback_fixture() -> void:
 			var runtime_path: String = String(binding_node.get_meta(&"xedats_runtime_path", ""))
 			_expect(runtime_path == "fallback_local",
 				"Xedats-unavailable fixture should use local fallback runtime path when singleton is unavailable.")
+			var fallback: AudioStreamPlayer3D = binding_node.get_node_or_null("GLTFAudioEmitterFallback") as AudioStreamPlayer3D
+			_expect(fallback != null and fallback.stream != null, "Fallback player should have a stream.")
+			if fallback != null and fallback.has_stream_playback():
+				_fallback_playback = weakref(fallback.get_stream_playback())
+				fallback.stop()
 
 	XedatsSingleton._set_instance_creation_blocked_for_tests(false)
 	if had_singleton:

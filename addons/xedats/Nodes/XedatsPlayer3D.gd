@@ -148,6 +148,10 @@ var _lowpass_effect_index: int = -1
 ## Emitted when playback finishes, providing this player instance.
 signal audio_finished_custom(player: XedatsPlayer3D)
 
+# Internal one-shot listeners follow this playback through natural completion
+# or forced pool reclamation. Only natural completion emits audio_finished_custom.
+signal _voice_ended()
+
 ## @signal occlusion_changed(is_occluded)
 ## Emitted whenever occlusion state changes.
 signal occlusion_changed(is_occluded: bool)
@@ -206,6 +210,7 @@ func _process(delta: float) -> void:
 
 ## Handles built-in finished signal and emits Xedats-specific completion signal.
 func _on_audio_finished() -> void:
+	_voice_ended.emit()
 	audio_finished_custom.emit(self )
 	
 	# Auto-return to pool if enabled
@@ -321,6 +326,7 @@ func _set_pool_info(is_from_pool: bool, pool_id: int) -> void:
 
 ## Resets this player state before returning it to pool.
 func _reset_for_pool() -> void:
+	_voice_ended.emit()
 	stop()
 	volume_db = 0.0
 	pitch_scale = 1.0

@@ -4,12 +4,17 @@ Open and run `res://addons/xedats/Tests_GLTF/GLTF/xedats_gltf_fixture_runner.tsc
 
 The runner's internal fixture/audio lookups are derived from `XedatsGLTFConfig`, so moving the Xedats addon normally only requires updating `res://addons/xedats/GLTF/xedats_gltf_config.gd` (or setting `XedatsGLTFConfig.XEDATS_ROOT` before use).
 
-The fixture suite expects two audio assets under `res://addons/Sound/Test_/Other/`:
+The fixtures include two synthetic 100 ms mono PCM tones under `Fixtures/Audio/`.
+The gate tone is 440 Hz and the unlock tone is 660 Hz. Both use a 16 kHz sample
+rate and a short fade at each end. Keep the two files distinct for source-order tests.
 
-- `open_gate_sfx.wav`
-- `door_unlock_sfx.wav`
+To check a standalone installation, copy only `addons/xedats` into a clean
+Godot project and run these commands from the project root.
 
-The relative-URI and reflection-cap fixtures resolve to that folder because the fixture path is four directories below `res://addons/`.
+```bash
+godot --headless --import
+godot --headless res://addons/xedats/Tests_GLTF/GLTF/xedats_gltf_fixture_runner.tscn
+```
 
 Runner lifecycle:
 - Registers `GLTFDocumentExtensionXedatsAudio` at runtime.

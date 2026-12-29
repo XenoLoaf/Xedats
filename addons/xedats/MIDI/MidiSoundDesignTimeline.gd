@@ -47,35 +47,21 @@ func _dispatch_event(event: MidiSequence.MidiEvent, track_idx: int) -> void:
 	super._dispatch_event(event, track_idx)
 
 
-func _dispatch_note(event: MidiSequence.MidiEvent, is_on: bool) -> void:
-	if not is_on:
-		if stop_on_note_off:
-			_stop_player_note(event.channel, event.note)
-		return
+func _stop_on_release() -> bool:
+	return stop_on_note_off
 
-	# Let parent handle basic dispatch (player creation, pitch, volume, category)
-	super._dispatch_note(event, is_on)
 
-	# Apply channel-specific overrides on top
-	var key: int = (event.channel << 8) | event.note
-	if not _active_notes.has(key):
-		return
-
-	var note_info: Dictionary = _active_notes[key] as Dictionary
-	var player: Node = note_info.get("player") as Node
-	if player == null or not is_instance_valid(player):
-		return
-
+func _configure_note_player(player: Node, channel: int) -> void:
 	if is_2d:
-		var offset_2d: Vector2 = channel_offsets_2d.get(event.channel, Vector2.ZERO) as Vector2
+		var offset_2d: Vector2 = channel_offsets_2d.get(channel, Vector2.ZERO) as Vector2
 		if offset_2d != Vector2.ZERO:
 			player.global_position = spatial_position_2d + offset_2d
 	else:
-		var offset: Vector3 = channel_offsets.get(event.channel, Vector3.ZERO) as Vector3
+		var offset: Vector3 = channel_offsets.get(channel, Vector3.ZERO) as Vector3
 		if offset != Vector3.ZERO:
 			player.global_position = spatial_position + offset
 
-	var category: String = channel_categories.get(event.channel, "") as String
+	var category: String = channel_categories.get(channel, "") as String
 	if not category.is_empty():
 		player.route_to_audio_category(category)
 
@@ -103,13 +89,3 @@ func _apply_channel_jitter(event: MidiSequence.MidiEvent) -> void:
 		return
 
 	_jitter_accumulator[event.channel] = accumulated - jitter
-
-
-func _stop_player_note(channel: int, note: int) -> void:
-	var key: int = (channel << 8) | note
-	if _active_notes.has(key):
-		var note_info: Dictionary = _active_notes[key] as Dictionary
-		var player: Node = note_info.get("player") as Node
-		if player != null and is_instance_valid(player):
-			player.stop()
-		_active_notes.erase(key)

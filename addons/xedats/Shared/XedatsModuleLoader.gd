@@ -19,17 +19,21 @@ extends RefCounted
 ##
 ## @module_gltf
 ## @module_2d
+## @module_3d
 ## @module_midi
 
 ## Runtime script paths used as a fallback when the global class cache is cold.
 const PLAYER_2D_SCRIPT_PATH: String = "res://addons/xedats/Nodes/XedatsPlayer2D.gd"
 const LISTENER_2D_SCRIPT_PATH: String = "res://addons/xedats/Nodes/XedatsListener2D.gd"
+const PLAYER_3D_SCRIPT_PATH: String = "res://addons/xedats/Nodes/XedatsPlayer3D.gd"
+const LISTENER_3D_SCRIPT_PATH: String = "res://addons/xedats/Nodes/XedatsListener3D.gd"
 const GLTF_EXTENSION_SCRIPT_PATH: String = "res://addons/xedats/GLTF/xedats_gltf_document_extension.gd"
 const GLTF_CONFIG_SCRIPT_PATH: String = "res://addons/xedats/GLTF/xedats_gltf_config.gd"
 const MIDI_SEQUENCE_SCRIPT_PATH: String = "res://addons/xedats/MIDI/MidiSequence.gd"
 
 static var _gltf_available: int = -1
 static var _2d_available: int = -1
+static var _3d_available: int = -1
 static var _midi_available: int = -1
 
 
@@ -98,6 +102,26 @@ static func is_2d_available() -> bool:
 	var available: bool = classes_available or scripts_available
 	if available:
 		_2d_available = 1
+	return available
+
+
+## Returns true when both the 3D player and 3D listener scripts exist.
+##
+## Discovery only. This does not load either script or initialize the pool.
+static func is_3d_available() -> bool:
+	if _3d_available == 1:
+		return true
+	var classes_available: bool = (
+		has_global_class("XedatsPlayer3D")
+		and has_global_class("XedatsListener3D")
+	)
+	var scripts_available: bool = (
+		has_script(PLAYER_3D_SCRIPT_PATH)
+		and has_script(LISTENER_3D_SCRIPT_PATH)
+	)
+	var available: bool = classes_available or scripts_available
+	if available:
+		_3d_available = 1
 	return available
 
 

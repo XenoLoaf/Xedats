@@ -34,6 +34,10 @@ var _occlusion_check_timer: float = 0.0
 
 signal audio_finished_custom(player: XedatsPlayer2D)
 
+# Internal one-shot listeners follow this playback through natural completion
+# or forced pool reclamation. Only natural completion emits audio_finished_custom.
+signal _voice_ended()
+
 signal occlusion_changed(is_occluded: bool)
 
 func _ready() -> void:
@@ -48,6 +52,7 @@ func play(from_position: float = 0.0) -> void:
 	super.play(from_position)
 
 func _on_audio_finished() -> void:
+	_voice_ended.emit()
 	audio_finished_custom.emit(self)
 
 	if auto_return_to_pool and _is_from_pool:
@@ -134,6 +139,7 @@ func _set_pool_info(is_from_pool: bool, pool_id: int) -> void:
 		_occlusion_check_timer = minf(occlusion_check_interval, 0.01 + offset)
 
 func _reset_for_pool() -> void:
+	_voice_ended.emit()
 	stop()
 	volume_db = 0.0
 	pitch_scale = 1.0

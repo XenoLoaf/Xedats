@@ -85,24 +85,17 @@ func load_from_file(path: String) -> int:
 		push_error("MidiSequence: Failed to open file: %s" % path)
 		return ERR_CANT_OPEN
 
-	var err: int = _parse_file(file)
+	var reader: ChunkReader = ChunkReader.new()
+	reader.file = file
+	var err: int = _parse_file(reader)
 	file.close()
 	return err
 
 
 func load_from_buffer(data: PackedByteArray) -> int:
-	var file: FileAccess = FileAccess.open("user://_midi_temp.mid", FileAccess.WRITE)
-	if file == null:
-		return ERR_CANT_CREATE
-	file.store_buffer(data)
-	file.close()
-
-	file = FileAccess.open("user://_midi_temp.mid", FileAccess.READ)
-	if file == null:
-		return ERR_CANT_OPEN
-	var err: int = _parse_file(file)
-	file.close()
-	return err
+	var reader: ChunkReader = ChunkReader.new()
+	reader.data = data
+	return _parse_file(reader)
 
 
 func get_total_event_count() -> int:
@@ -112,101 +105,176 @@ func get_total_event_count() -> int:
 	return count
 
 
+## One time signature segment. Beat and bar offsets are zero-based internally.
+class Meter:
+	var tick: int = 0
+	var beat: int = 0
+	var bar: int = 0
+	var beats_per_bar: int = 4
+	var ticks_per_beat: float = 1.0
+
+	func beat_at(position: float) -> float:
+		return beat + (position - tick) / ticks_per_beat
+
+	func tick_at(index: int) -> float:
+		return tick + (index - beat) * ticks_per_beat
+
+
+## Snapshot the tempo and meter segments once per playback. Each change affects only
+## subsequent ticks. Equal-tick changes follow track order, then event order.
+class TempoMap:
+	var _ticks: PackedInt64Array = PackedInt64Array()
+	var _seconds: PackedFloat64Array = PackedFloat64Array()
+	var _tempos: PackedInt64Array = PackedInt64Array()
+	var _division: int
+	var _meter_ticks: PackedInt64Array = PackedInt64Array()
+	var _meter_beats: PackedInt64Array = PackedInt64Array()
+	var _meters: Array[Meter] = []
+
+	func _init(song: MidiSequence) -> void:
+		_division = song.division
+		var changes: Dictionary = {0: 500000}
+		var signatures: Dictionary = {0: Vector2i(4, 4)}
+		for track: MidiTrack in song.tracks:
+			for event: MidiEvent in track.events:
+				if event.event_type == MidiEventType.TEMPO and event.tempo > 0:
+					changes[event.absolute_time] = event.tempo
+				elif event.event_type == MidiEventType.TIME_SIGNATURE:
+					if event.numerator > 0 and event.denominator > 0 and event.denominator <= 128:
+						signatures[event.absolute_time] = Vector2i(event.numerator, event.denominator)
+		_build_meters(signatures)
+		_ticks = PackedInt64Array(changes.keys())
+		_ticks.sort()
+		var elapsed: float = 0.0
+		for i: int in range(_ticks.size()):
+			if i > 0 and _division > 0:
+				elapsed += (_ticks[i] - _ticks[i - 1]) * float(_tempos[i - 1]) / (_division * 1000000.0)
+			_seconds.append(elapsed)
+			_tempos.append(changes[_ticks[i]])
+
+	func _build_meters(signatures: Dictionary) -> void:
+		var starts: Array = signatures.keys()
+		starts.sort()
+		var previous: Meter
+		for tick: int in starts:
+			var signature: Vector2i = signatures[tick]
+			var meter: Meter = Meter.new()
+			meter.tick = tick
+			meter.beats_per_bar = signature.x
+			meter.ticks_per_beat = maxi(1, _division) * 4.0 / signature.y
+			if previous != null:
+				if meter.beats_per_bar == previous.beats_per_bar and meter.ticks_per_beat == previous.ticks_per_beat:
+					continue
+				# A change closes any partial beat and measure at this tick.
+				meter.beat = ceili(previous.beat_at(tick))
+				meter.bar = previous.bar + ceili(float(meter.beat - previous.beat) / previous.beats_per_bar)
+			_meter_ticks.append(tick)
+			_meter_beats.append(meter.beat)
+			_meters.append(meter)
+			previous = meter
+
+	func meter_at_tick(tick: int) -> Meter:
+		return _meters[maxi(0, _meter_ticks.bsearch(tick, false) - 1)]
+
+	func meter_at_beat(index: int) -> Meter:
+		return _meters[maxi(0, _meter_beats.bsearch(index, false) - 1)]
+
+	func tempo_at(tick: int) -> int:
+		return _tempos[maxi(0, _ticks.bsearch(tick, false) - 1)]
+
+	func seconds_at(tick: float, bpm: float) -> float:
+		if _division <= 0:
+			return 0.0
+		if bpm > 0.0:
+			return tick * 60.0 / (bpm * _division)
+		var i: int = maxi(0, _ticks.bsearch(floori(tick), false) - 1)
+		return _seconds[i] + (tick - _ticks[i]) * _tempos[i] / (_division * 1000000.0)
+
+	func tick_at(seconds: float, bpm: float) -> float:
+		if _division <= 0:
+			return 0.0
+		var position: float
+		if bpm > 0.0:
+			position = seconds * bpm * _division / 60.0
+		else:
+			var i: int = maxi(0, _seconds.bsearch(seconds, false) - 1)
+			position = _ticks[i] + (seconds - _seconds[i]) * _division * 1000000.0 / _tempos[i]
+		# Correct round-off at exact tick boundaries without rounding real sub-ticks.
+		var nearest: float = roundf(position)
+		return nearest if absf(nearest - position) < 0.0000001 else position
+
+
 func get_tempo_at_tick(tick: int) -> int:
-	var tempo: int = 500000
-	if tracks.is_empty():
-		return tempo
-	var first_track: MidiTrack = tracks[0] as MidiTrack
-	for event_variant: Variant in first_track.events:
-		var event: MidiEvent = event_variant as MidiEvent
-		if event.absolute_time > tick:
-			break
-		if event.event_type == MidiEventType.TEMPO:
-			tempo = event.tempo
-	return tempo
+	return TempoMap.new(self).tempo_at(tick)
 
 
 func ticks_to_seconds(ticks: int, override_bpm: float = -1.0) -> float:
-	var tempo: int = get_tempo_at_tick(ticks)
-	var usec_per_beat: float = float(tempo)
-	if override_bpm > 0.0:
-		usec_per_beat = 60000000.0 / override_bpm
-	var usec_per_tick: float = usec_per_beat / float(division)
-	return float(ticks) * usec_per_tick / 1000000.0
+	return TempoMap.new(self).seconds_at(ticks, override_bpm)
 
 
 func seconds_to_ticks(seconds: float, override_bpm: float = -1.0) -> int:
-	var tempo: int = 500000
-	if tracks.size() > 0:
-		var first_track: MidiTrack = tracks[0] as MidiTrack
-		if first_track.events.size() > 0:
-			for event_variant: Variant in first_track.events:
-				var event: MidiEvent = event_variant as MidiEvent
-				if event.event_type == MidiEventType.TEMPO:
-					tempo = event.tempo
-					break
-	var usec_per_beat: float = float(tempo)
-	if override_bpm > 0.0:
-		usec_per_beat = 60000000.0 / override_bpm
-	var usec_per_tick: float = usec_per_beat / float(division)
-	return int(seconds * 1000000.0 / usec_per_tick)
+	return floori(TempoMap.new(self).tick_at(seconds, override_bpm))
 
 
-func _parse_file(file: FileAccess) -> int:
-	tracks.clear()
-	format = 0
-	num_tracks = 0
-	division = 480
-	duration_ticks = 0
+# File loads keep one track in memory. Buffer loads never touch user storage.
+class ChunkReader:
+	var file: FileAccess
+	var data: PackedByteArray
+	var pos: int = 0
 
-	# Read header chunk ID
-	var chunk_id: String = _read_chunk_id(file)
-	if chunk_id != "MThd":
-		push_error("MidiSequence: Invalid MIDI file header: '%s'" % chunk_id)
+	func read(count: int) -> PackedByteArray:
+		if file != null:
+			if count > file.get_length() - file.get_position():
+				return PackedByteArray()
+			return file.get_buffer(count)
+		if count > data.size() - pos:
+			return PackedByteArray()
+		pos += count
+		return data.slice(pos - count, pos)
+
+	func chunk(id: String) -> PackedByteArray:
+		var prefix: PackedByteArray = read(8)
+		if prefix.size() != 8 or prefix.slice(0, 4) != id.to_ascii_buffer():
+			return PackedByteArray()
+		var length: int = (prefix[4] << 24) | (prefix[5] << 16) | (prefix[6] << 8) | prefix[7]
+		var payload: PackedByteArray = read(length)
+		return payload if payload.size() == length else PackedByteArray()
+
+
+func _parse_file(reader: ChunkReader) -> int:
+	var header: PackedByteArray = reader.chunk("MThd")
+	if header.size() < 6:
+		return ERR_FILE_CORRUPT
+	var new_format: int = (header[0] << 8) | header[1]
+	var count: int = (header[2] << 8) | header[3]
+	var ppqn: int = (header[4] << 8) | header[5]
+	if new_format > 1 or ppqn & 0x8000:
+		return ERR_UNAVAILABLE
+	if ppqn == 0 or count == 0 or (new_format == 0 and count != 1):
 		return ERR_FILE_CORRUPT
 
-	var header_length: int = file.get_32()  # big-endian, should be 6
-	if header_length < 6:
-		push_error("MidiSequence: Invalid header length: %d" % header_length)
-		return ERR_FILE_CORRUPT
-
-	format = file.get_16()
-	num_tracks = file.get_16()
-	division = file.get_16()
-
-	# Skip extra header bytes if present
-	for _i: int in range(6, header_length):
-		file.get_8()
-
-	# Parse each track
-	for _track_index: int in range(num_tracks):
-		var track: MidiTrack = _parse_track(file)
+	var parsed: Array = []
+	var duration: int = 0
+	for _index: int in range(count):
+		var track: MidiTrack = _parse_track(reader.chunk("MTrk"))
 		if track == null:
 			return ERR_FILE_CORRUPT
-		tracks.append(track)
+		parsed.append(track)
+		if not track.events.is_empty():
+			duration = maxi(duration, track.events.back().absolute_time)
 
-	# Calculate duration
-	for track: MidiTrack in tracks:
-		if track.events.size() > 0:
-			var last_event: MidiEvent = track.events[track.events.size() - 1] as MidiEvent
-			if last_event.absolute_time > duration_ticks:
-				duration_ticks = last_event.absolute_time
-
+	# Publish only after every declared track has been decoded.
+	format = new_format
+	num_tracks = count
+	division = ppqn
+	tracks = parsed
+	duration_ticks = duration
 	return OK
 
 
-func _parse_track(file: FileAccess) -> MidiTrack:
-	var chunk_id: String = _read_chunk_id(file)
-	if chunk_id != "MTrk":
-		push_error("MidiSequence: Expected MTrk chunk, got '%s'" % chunk_id)
+func _parse_track(track_data: PackedByteArray) -> MidiTrack:
+	if track_data.is_empty():
 		return null
-
-	var track_length: int = file.get_32()
-	var track_data: PackedByteArray = file.get_buffer(track_length)
-	if track_data.size() < track_length:
-		push_error("MidiSequence: Track data truncated")
-		return null
-
 	var track: MidiTrack = MidiTrack.new()
 	var pos: int = 0
 	var absolute_time: int = 0
@@ -215,6 +283,8 @@ func _parse_track(file: FileAccess) -> MidiTrack:
 	while pos < track_data.size():
 		var event: MidiEvent = MidiEvent.new()
 		var delta_result: Array = _read_vlq(track_data, pos)
+		if delta_result.is_empty() or delta_result[1] >= track_data.size():
+			return null
 		event.delta_time = int(delta_result[0])
 		pos = int(delta_result[1])
 		absolute_time += event.delta_time
@@ -226,7 +296,6 @@ func _parse_track(file: FileAccess) -> MidiTrack:
 		if status_byte < 0x80:
 			# Running status — use previous status byte, rewind pos
 			if running_status == 0:
-				push_error("MidiSequence: Running status with no previous status at pos %d" % pos)
 				return null
 			status_byte = running_status
 			pos -= 1
@@ -236,9 +305,13 @@ func _parse_track(file: FileAccess) -> MidiTrack:
 			running_status = 0
 
 		if status_byte == 0xFF:
+			if pos >= track_data.size() or track_data[pos] >= 0x80:
+				return null
 			var meta_type: int = track_data[pos]
 			pos += 1
 			var length_result: Array = _read_vlq(track_data, pos)
+			if length_result.is_empty() or length_result[0] > track_data.size() - length_result[1]:
+				return null
 			var meta_length: int = int(length_result[0])
 			pos = int(length_result[1])
 
@@ -247,31 +320,38 @@ func _parse_track(file: FileAccess) -> MidiTrack:
 					# Sequence number (ignored in SMF)
 					pos += meta_length
 					continue
-				0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07:
+				0x01, 0x02, 0x04, 0x05, 0x06, 0x07:
 					# Text events
 					event.event_type = MidiEventType.TEXT
 					event.meta_type = meta_type
 					event.meta_text = track_data.slice(pos, pos + meta_length).get_string_from_utf8()
-				# Fall through to pos advance
 				0x20:
 					# Channel prefix
 					pos += meta_length
 					continue
 				0x2F:
+					if meta_length != 0:
+						return null
 					event.event_type = MidiEventType.END_OF_TRACK
 				0x51:
-					if meta_length >= 3:
-						event.event_type = MidiEventType.TEMPO
-						event.tempo = (track_data[pos] << 16) | (track_data[pos + 1] << 8) | track_data[pos + 2]
+					if meta_length != 3:
+						return null
+					event.event_type = MidiEventType.TEMPO
+					event.tempo = (track_data[pos] << 16) | (track_data[pos + 1] << 8) | track_data[pos + 2]
+					if event.tempo == 0:
+						return null
 				0x58:
-					if meta_length >= 4:
-						event.event_type = MidiEventType.TIME_SIGNATURE
-						event.numerator = track_data[pos]
-						event.denominator = 1 << track_data[pos + 1]
+					if meta_length != 4 or track_data[pos] == 0 or track_data[pos + 1] >= 63:
+						return null
+					event.event_type = MidiEventType.TIME_SIGNATURE
+					event.numerator = track_data[pos]
+					event.denominator = 1 << track_data[pos + 1]
 				0x59:
-					if meta_length >= 2:
-						event.event_type = MidiEventType.KEY_SIGNATURE
+					if meta_length != 2:
+						return null
+					event.event_type = MidiEventType.KEY_SIGNATURE
 				0x03:
+					event.meta_type = meta_type
 					event.event_type = MidiEventType.TRACK_NAME
 					event.meta_text = track_data.slice(pos, pos + meta_length).get_string_from_utf8()
 					track.track_name = event.meta_text
@@ -285,6 +365,8 @@ func _parse_track(file: FileAccess) -> MidiTrack:
 
 		elif status_byte == 0xF0 or status_byte == 0xF7:
 			var length_result: Array = _read_vlq(track_data, pos)
+			if length_result.is_empty() or length_result[0] > track_data.size() - length_result[1]:
+				return null
 			var sysex_length: int = int(length_result[0])
 			pos = int(length_result[1])
 			event.event_type = MidiEventType.SYSEX
@@ -296,12 +378,18 @@ func _parse_track(file: FileAccess) -> MidiTrack:
 			event.channel = status_byte & 0x0F
 			var message_type: int = status_byte & 0xF0
 
+			if message_type == 0xF0:
+				return null
+			var width: int = 1 if message_type in [0xC0, 0xD0] else 2
+			if pos + width > track_data.size() or track_data[pos] >= 0x80:
+				return null
+			if width == 2 and track_data[pos + 1] >= 0x80:
+				return null
 			match message_type:
 				0x80:
 					event.event_type = MidiEventType.NOTE_OFF
 					event.note = track_data[pos]
 					event.velocity = track_data[pos + 1]
-					pos += 2
 				0x90:
 					var velocity: int = track_data[pos + 1]
 					if velocity == 0:
@@ -310,50 +398,38 @@ func _parse_track(file: FileAccess) -> MidiTrack:
 						event.event_type = MidiEventType.NOTE_ON
 					event.note = track_data[pos]
 					event.velocity = velocity
-					pos += 2
 				0xA0:
 					event.event_type = MidiEventType.AFTERTOUCH
 					event.note = track_data[pos]
 					event.value = track_data[pos + 1]
-					pos += 2
 				0xB0:
 					event.event_type = MidiEventType.CONTROL_CHANGE
 					event.controller = track_data[pos]
 					event.value = track_data[pos + 1]
-					pos += 2
 				0xC0:
 					event.event_type = MidiEventType.PROGRAM_CHANGE
 					event.program = track_data[pos]
-					pos += 1
 				0xD0:
 					event.event_type = MidiEventType.CHANNEL_PRESSURE
 					event.value = track_data[pos]
-					pos += 1
 				0xE0:
 					event.event_type = MidiEventType.PITCH_BEND
 					event.pitch_bend = track_data[pos] | (track_data[pos + 1] << 7)
-					pos += 2
-				_:
-					pos += 1  # Skip unknown status
+			pos += width
 
 			track.events.append(event)
 
 	return track
 
 
-func _read_chunk_id(file: FileAccess) -> String:
-	var bytes: PackedByteArray = file.get_buffer(4)
-	return bytes.get_string_from_ascii()
-
-
 func _read_vlq(data: PackedByteArray, start: int) -> Array:
 	var value: int = 0
 	var pos: int = start
 	var byte_val: int
-	while pos < data.size():
+	while pos < data.size() and pos - start < 4:
 		byte_val = data[pos]
 		pos += 1
 		value = (value << 7) | (byte_val & 0x7F)
 		if (byte_val & 0x80) == 0:
-			break
-	return [value, pos]
+			return [value, pos]
+	return []

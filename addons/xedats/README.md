@@ -1,6 +1,6 @@
 # Xedats — XenoLoaf's Dynamic Audio Tool System
 
-Zero-dependency 3D/2D audio system plugin for Godot 4.7+ (verified on 4.7.2).
+Zero-dependency 3D/2D audio system plugin for Godot 4.7+ (verified on 4.7.2 and 4.8 stable).
 
 ## What this package contains
 

@@ -176,6 +176,7 @@ func _ready() -> void:
 ## @param default_volume Default linear volume [0.0, 1.0].
 ## @param default_pitch Default pitch multiplier.
 ## @param audio_category Category name (e.g. SFX, Music).
+## @param is_3d Request 3D playback (default). Missing routes leave the registry unchanged.
 ## @return bool True if registration succeeds.
 func register_event(event_name: String, audio_container: AudioArrayContainer,
 					default_volume: float = 1.0, default_pitch: float = 1.0,
@@ -184,6 +185,9 @@ func register_event(event_name: String, audio_container: AudioArrayContainer,
 		push_error("Xedats: Cannot register event '%s' with null audio container" % event_name)
 		return false
 	
+	if not _route_available(is_3d):
+		return false
+
 	if _audio_events.has(event_name):
 		push_warning("Xedats: Event '%s' already registered, updating..." % event_name)
 	
@@ -197,6 +201,9 @@ func register_event(event_name: String, audio_container: AudioArrayContainer,
 	event_registered.emit(event_name)
 	
 	return true
+
+func _route_available(is_3d: bool) -> bool:
+	return XedatsModuleLoader.is_3d_available() if is_3d else XedatsModuleLoader.is_2d_available()
 
 ## Unregisters an audio event by name.
 ## @param event_name Event identifier.
@@ -252,7 +259,11 @@ func trigger_event(event_name: String,
 		return null
 
 	var player: Node
-	if event.is_3d or not XedatsModuleLoader.is_2d_available():
+	if not _route_available(event.is_3d):
+		event_creation_failed.emit(event_name, "Requested audio dimension unavailable")
+		return null
+
+	if event.is_3d:
 		player = xedats.create_player_3d(position) as Node
 	else:
 		var pos_2d: Vector2 = Vector2(position.x, position.y)
@@ -278,12 +289,14 @@ func trigger_event(event_name: String,
 	event.current_playback_count += 1
 	_record_playback(event_name)
 
-	player.audio_finished_custom.connect(func(_p: Node):
+	var on_end: Callable = func() -> void:
 		event.current_playback_count = max(0, event.current_playback_count - 1)
-	, CONNECT_ONE_SHOT)
+	player._voice_ended.connect(on_end, CONNECT_ONE_SHOT)
 
 	event_triggered.emit(event_name, player)
-
+	# A listener may have returned or stolen this voice during the signal.
+	if not is_instance_valid(player) or not player._voice_ended.is_connected(on_end):
+		return null
 	return player
 
 ## Triggers an event using a params dictionary interface.

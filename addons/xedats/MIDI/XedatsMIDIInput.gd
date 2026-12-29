@@ -4,12 +4,18 @@ extends Node
 ## Captures [InputEventMIDI] from hardware MIDI controllers and maps
 ## CC messages to Xedats category volumes and note messages to audio events.
 ##
-## Calls [method OS.open_midi_inputs] automatically in [method _ready].
+## Automatic listeners share MIDI inputs until the last listener closes or exits.
 ## Device names can be queried with [method get_connected_devices].
 
 @export var note_map: MidiNoteMap
 @export var cc_volumes: Dictionary = {}
-@export var enabled: bool = true
+@export var enabled: bool = true:
+	set(value):
+		if enabled == value:
+			return
+		enabled = value
+		if is_inside_tree() and _started:
+			_sync_input()
 @export var use_velocity: bool = true
 @export var volume_scale: float = 1.0
 @export var audio_category: String = "SFX"
@@ -26,55 +32,84 @@ signal note_off(note: int, channel: int)
 signal midi_opened(devices: Array)
 signal message_discarded(note: int, channel: int, reason: String)
 
+# Godot exposes one MIDI driver for the entire process, including subclasses.
+static var _driver: Object = OS
+static var _listeners: int = 0
+static var _owns_driver: bool = false
+
 var _midi_open: bool = false
+var _started: bool = false
+var _auto_pending: bool = false
 
 const _NOTE_NAMES: Array[String] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 
 
+func _enter_tree() -> void:
+	_auto_pending = auto_open
+	# Godot only calls _ready on the first entry by default.
+	if _started:
+		_sync_input()
+
+
 func _ready() -> void:
-	if enabled and auto_open:
+	_started = true
+	_sync_input()
+
+
+func _sync_input() -> void:
+	if enabled and _auto_pending and auto_open and not _midi_open:
 		open_midi()
+	else:
+		set_process_input(enabled and _midi_open)
 
 
 func open_midi() -> void:
+	_auto_pending = false
 	if _midi_open:
 		return
-
-	OS.open_midi_inputs()
+	if _listeners == 0:
+		# Leave inputs already connected by another system under its control.
+		_owns_driver = _driver.get_connected_midi_inputs().is_empty()
+		if _owns_driver:
+			_driver.open_midi_inputs()
+	_listeners += 1
 	_midi_open = true
 	set_process_input(enabled)
 
-	var raw: PackedStringArray = OS.get_connected_midi_inputs()
-	var devices: Array = []
-	for d: String in raw:
-		devices.append(d)
-	print("[XedatsMIDIInput] open_midi: devices=%s" % var_to_str(devices))
-	midi_opened.emit(devices)
-
+	var devices: Array = get_connected_devices()
+	if verbose_log:
+		print("[XedatsMIDIInput] open_midi: devices=%s" % var_to_str(devices))
 	if devices.is_empty():
 		push_warning("XedatsMIDIInput: MIDI driver opened but no devices detected.")
+	midi_opened.emit(devices)
 
 
 func close_midi() -> void:
+	_auto_pending = false
 	if not _midi_open:
 		return
-	OS.close_midi_inputs()
 	_midi_open = false
 	set_process_input(false)
+	_listeners -= 1
+	if _listeners == 0 and _owns_driver:
+		_owns_driver = false
+		_driver.close_midi_inputs()
 
 
 func _exit_tree() -> void:
-	pass
+	close_midi()
+
+
+func _notification(what: int) -> void:
+	# A manual open can happen before the node ever enters the tree.
+	if what == NOTIFICATION_PREDELETE and _midi_open:
+		close_midi()
 
 
 func get_connected_devices() -> Array:
 	if not _midi_open:
 		return []
-	var raw: PackedStringArray = OS.get_connected_midi_inputs()
-	var devices: Array = []
-	for d: String in raw:
-		devices.append(d)
-	return devices
+	return Array(_driver.get_connected_midi_inputs())
 
 
 func _print_midi_event(midi: InputEventMIDI) -> void:
@@ -103,7 +138,8 @@ func _input(event: InputEvent) -> void:
 		_print_midi_event(midi_event)
 
 	if channel_filter >= 0 and midi_event.channel != channel_filter:
-		message_discarded.emit(midi_event.pitch, midi_event.channel, "channel_filter")
+		var number: int = midi_event.controller_number if midi_event.message == MIDI_MESSAGE_CONTROL_CHANGE else midi_event.pitch
+		message_discarded.emit(number, midi_event.channel, "channel_filter")
 		return
 
 	get_viewport().set_input_as_handled()
@@ -123,12 +159,11 @@ func _input(event: InputEvent) -> void:
 
 
 func _handle_cc(midi: InputEventMIDI) -> void:
-	cc_received.emit(midi.controller, midi.value, midi.channel)
+	var number: int = midi.controller_number
+	var value: int = midi.controller_value
+	cc_received.emit(number, value, midi.channel)
 
-	if not cc_volumes.has(midi.controller):
-		return
-
-	var category: String = String(cc_volumes[midi.controller])
+	var category: String = String(cc_volumes.get(number, ""))
 	if category.is_empty():
 		return
 
@@ -136,7 +171,7 @@ func _handle_cc(midi: InputEventMIDI) -> void:
 	if xedats == null:
 		return
 
-	var volume: float = clamp(float(midi.controller_value) / 127.0, 0.0, 1.0)
+	var volume: float = clamp(float(value) / 127.0, 0.0, 1.0)
 	xedats.set_category_volume(category, volume)
 
 
@@ -164,28 +199,10 @@ func _handle_note_on(midi: InputEventMIDI) -> void:
 	if event_name.is_empty() and container == null:
 		return
 
-	var xedats: XedatsSingleton = XedatsSingleton.instance()
-	if xedats == null:
-		return
-
 	var velocity_vol: float = clamp(float(midi.velocity) / 127.0, 0.0, 1.0) if use_velocity else 1.0
 	var volume: float = clamp(velocity_vol * volume_scale * resolved_volume_scale, 0.0, 1.0)
 
-	var player: Node = null
-	if is_2d:
-		if container != null:
-			player = xedats.create_player_2d(spatial_position_2d)
-			if player != null:
-				player.play_random_from_container(container)
-		elif not event_name.is_empty():
-			player = xedats.trigger_audio_event(event_name, Vector3(spatial_position_2d.x, spatial_position_2d.y, 0.0))
-	else:
-		if container != null:
-			player = xedats.create_player_3d(spatial_position)
-			if player != null:
-				player.play_random_from_container(container)
-		elif not event_name.is_empty():
-			player = xedats.trigger_audio_event(event_name, spatial_position)
+	var player: Node = MidiNoteMap.play_resolved(container, event_name, is_2d, spatial_position_2d, spatial_position)
 
 	if player != null:
 		var base_freq: float = 440.0 * pow(2.0, float(midi.pitch - 69) / 12.0)
@@ -206,4 +223,3 @@ func remove_cc_volume(cc: int) -> void:
 
 func set_enabled(p_enabled: bool) -> void:
 	enabled = p_enabled
-	set_process_input(enabled and _midi_open)

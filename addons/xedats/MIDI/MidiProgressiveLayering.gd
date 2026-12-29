@@ -32,85 +32,102 @@ extends Node
 ## Whether all layers are playing.
 var is_playing: bool = false
 
-var _sequencers: Array = []  # Array[MidiSequencer]
-var _current_volumes: Array[float] = []
-var _ready_count: int = 0
-var _all_ready: bool = false
+# Keep the fade state and definition with their player. A skipped slot in the
+# source array must never change which threshold or gain drives another layer.
+class LayerSequencer extends MidiSequencer:
+	var definition: MidiLayerDefinition
+	var blend: float = 0.0
+
+	func update_gain(level: float, delta: float) -> void:
+		var target: float = 1.0 if level >= definition.threshold else 0.0
+		if definition.fade_duration <= 0.0:
+			blend = target
+		else:
+			blend = move_toward(blend, target, delta / definition.fade_duration)
+		volume_scale = blend * definition.volume_scale
+
+
+var _sequencers: Array[LayerSequencer] = []
+var _play_requested: bool = false
 
 
 func _ready() -> void:
-	_create_sequencers()
-	set_process(true)
+	set_process(false)
+	if _play_requested:
+		_start()
+	else:
+		_prepare_layers()
+
+
+func _exit_tree() -> void:
+	stop()
+	request_ready()
 
 
 func _process(delta: float) -> void:
-	if not is_playing or not _all_ready:
+	if not is_playing:
 		return
-
-	for i: int in range(layers.size()):
-		if i >= _sequencers.size():
-			break
-
-		var layer: MidiLayerDefinition = layers[i] as MidiLayerDefinition
-		var target: float = layer.volume_scale if intensity >= layer.threshold else 0.0
-		var speed: float = 1.0 / max(layer.fade_duration, 0.01)
-		_current_volumes[i] = move_toward(_current_volumes[i], target, delta * speed)
-
-		var seq: MidiSequencer = _sequencers[i] as MidiSequencer
-		seq.volume_scale = _current_volumes[i] * layer.volume_scale
+	for seq: LayerSequencer in _sequencers:
+		seq.tempo_override = bpm
+		seq.update_gain(intensity, delta)
 
 
 func play() -> void:
-	if not _all_ready:
-		_all_ready = true
+	if not is_node_ready():
+		_play_requested = true
+		return
+	_start()
 
-	for seq_variant: Variant in _sequencers:
-		var seq: MidiSequencer = seq_variant as MidiSequencer
-		if seq != null:
-			seq.play()
 
-	is_playing = true
+func _start() -> void:
+	stop()
+	_prepare_layers()
+	for seq: LayerSequencer in _sequencers:
+		seq.update_gain(intensity, 0.0)
+		seq.play()
+	is_playing = not _sequencers.is_empty()
+	set_process(is_playing)
 
 
 func stop() -> void:
-	for seq_variant: Variant in _sequencers:
-		var seq: MidiSequencer = seq_variant as MidiSequencer
-		if seq != null:
-			seq.stop()
-
+	_play_requested = false
 	is_playing = false
+	set_process(false)
+	for seq: LayerSequencer in _sequencers:
+		seq.stop()
+		seq.blend = 0.0
+		seq.volume_scale = 0.0
 
 
 func set_intensity(value: float) -> void:
-	intensity = clamp(value, 0.0, 1.0)
+	intensity = clampf(value, 0.0, 1.0)
 
 
-func _create_sequencers() -> void:
-	for layer_variant: Variant in layers:
-		var layer: MidiLayerDefinition = layer_variant as MidiLayerDefinition
+func _prepare_layers() -> void:
+	var count: int = 0
+	var flat: bool = not XedatsModuleLoader.is_3d_available() and XedatsModuleLoader.is_2d_available()
+	for layer: MidiLayerDefinition in layers:
 		if layer == null or layer.sequence == null:
 			continue
-
-		var seq: MidiSequencer = MidiSequencer.new()
+		if layer.sequence.tracks.is_empty() or layer.sequence.duration_ticks <= 0 or layer.sequence.division <= 0:
+			continue
+		if count == _sequencers.size():
+			var child: LayerSequencer = LayerSequencer.new()
+			child.name = "LayerSequencer_%d" % count
+			child.volume_scale = 0.0
+			_sequencers.append(child)
+			add_child(child)
+		var seq: LayerSequencer = _sequencers[count]
+		seq.definition = layer
 		seq.sequence = layer.sequence
 		seq.note_map = layer.note_map
+		seq.is_2d = flat
 		seq.audio_category = layer.bus_override if not layer.bus_override.is_empty() else audio_category
-		seq.volume_scale = 0.0
 		seq.tempo_override = bpm
 		seq.loop = true
-		seq.name = "LayerSequencer_%d" % _sequencers.size()
+		count += 1
 
-		seq.ready.connect(_on_sequencer_ready.bind(_sequencers.size()))
-
-		add_child(seq)
-		_sequencers.append(seq)
-		_current_volumes.append(0.0)
-
-	_ready_count = 0
-	_all_ready = _sequencers.is_empty()
-
-
-func _on_sequencer_ready(_idx: int) -> void:
-	_ready_count += 1
-	if _ready_count >= _sequencers.size():
-		_all_ready = true
+	while _sequencers.size() > count:
+		var unused: LayerSequencer = _sequencers.pop_back()
+		remove_child(unused)
+		unused.queue_free()
