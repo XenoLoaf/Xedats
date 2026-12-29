@@ -45,6 +45,8 @@ The singleton creates itself lazily and attaches to the scene tree root — no a
 ## Quick Start
 
 ```gdscript
+var audio := XedatsSingleton.instance()
+
 # Play a 3D sound at position
 var player: XedatsPlayer3D = audio.create_player_3d(global_position)
 player.stream = preload("res://audio/explosion.ogg")
@@ -56,8 +58,10 @@ var ui_player: XedatsPlayer2D = audio.create_player_2d(Vector2.ZERO)
 ui_player.stream = preload("res://audio/click.ogg")
 ui_player.play()
 
-# Use the event system
-audio.get_event_system().register_event("player_jump", jump_stream, 0.8, 1.0, "SFX")
+# Use the event system with a single clip
+var jump_audio := AudioArrayContainer.new()
+jump_audio.StreamContainer = [preload("res://audio/jump.ogg")]
+audio.get_event_system().register_event("player_jump", jump_audio, 0.8, 1.0, "SFX")
 audio.trigger_audio_event("player_jump", global_position)
 ```
 
@@ -285,6 +289,17 @@ Xedats-Standalone/
 ---
 
 ## Testing
+
+Run the same smoke checks as GitHub Actions from a fresh checkout with Python 3
+and Godot 4.7+ on your `PATH`.
+
+```sh
+python test-environment/run_headless.py
+```
+
+Pass `--godot /path/to/godot` to select an engine executable. On Windows, use the
+console executable. The runner creates a temporary project for the 2D, Xebug
+provider, glTF fixture, and overlay doctor checks and prints its path.
 
 The 2D test scene runs headlessly in a project that contains `addons/xedats/`:
 
