@@ -165,13 +165,20 @@ func _run_fixture_suite() -> void:
 	await get_tree().process_frame
 
 	_teardown_runner()
-	# The audio thread can still own a stopped WAV after the scene is freed.
-	if _fallback_playback != null:
-		var deadline: int = Time.get_ticks_msec() + 1000
-		while _fallback_playback.get_ref() != null and Time.get_ticks_msec() < deadline:
-			await get_tree().process_frame
-		_expect(_fallback_playback.get_ref() == null, "Fallback audio playback did not release after teardown.")
+	# The mixer can still own pooled and fallback WAVs after their nodes are freed.
+	var deadline: int = Time.get_ticks_msec() + 1000
+	while _has_fixture_audio() and Time.get_ticks_msec() < deadline:
+		await get_tree().process_frame
+	_expect(not _has_fixture_audio(), "Fixture WAVs and fallback playback should release after teardown.")
 	_print_summary()
+
+
+func _has_fixture_audio() -> bool:
+	return (
+		ResourceLoader.has_cached(EXPECTED_CAP_PATH_0)
+		or ResourceLoader.has_cached(EXPECTED_CAP_PATH_1)
+		or (_fallback_playback != null and _fallback_playback.get_ref() != null)
+	)
 
 
 func _register_runtime_extension() -> void:
@@ -1632,6 +1639,9 @@ func _validate_xedats_unavailable_fallback_fixture() -> void:
 	var existing_singleton: XedatsSingleton = XedatsSingleton.peek_instance()
 	var had_singleton: bool = existing_singleton != null
 	if existing_singleton != null:
+		for child: Node in existing_singleton.get_children():
+			if child is AudioStreamPlayer3D:
+				child.stop()
 		existing_singleton.queue_free()
 		await get_tree().process_frame
 

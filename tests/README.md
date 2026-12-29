@@ -36,7 +36,7 @@ From a freshly imported full project run the fixture scene and inspect the entir
 godot --headless --quit-after 600 res://addons/xedats/Tests_GLTF/GLTF/xedats_gltf_fixture_runner.tscn
 ```
 
-Require exit zero and the successful fixture summary. The unavailable-singleton fixture deliberately warns about local fallback. Script errors, leaked ObjectDB instances or resources still in use indicate a failure even after a passing summary. Use `--verbose` to identify held resources. The runner waits for asynchronous validations and allows up to one second for the stopped fallback playback to be released.
+Require exit zero and the successful fixture summary. The unavailable-singleton fixture deliberately warns about local fallback. Script errors, leaked ObjectDB instances or resources still in use indicate a failure even after a passing summary. Use `--verbose` to identify held resources. The runner stops the pooled players before freeing the singleton and allows up to one second after teardown for the fixture WAVs and fallback playback to be released.
 
 ## Sequencer note lifecycle
 
